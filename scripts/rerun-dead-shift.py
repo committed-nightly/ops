@@ -53,6 +53,37 @@ All three shift failures so far left no record at all, so this has never yet
 been tested against a shift that got halfway. The known hole is a branch
 pushed with no PR and no ledger line: attempt 2 would not see it.
 
+## A usage limit is the one failure where "now" is the wrong time
+
+Every shift failure between 2026-09-04 and 2026-11-30 was the same one: the
+subscription's 5-hour usage limit. The agent answers with one line and stops
+in under a second, and the second attempt this script asked for went out
+within a minute, into the same limit, and failed identically:
+
+  run          shift  attempt 1 ended  re-run asked  limit reset
+  43730438948  Jen    15:32 11-15      15:32         17:50
+  43773571478  Moss   23:20 11-15      23:20         23:30
+  46286323437  Jen    16:51 11-29      16:51         18:30
+
+Moss's was ten minutes early, and that is the digest logbook#76 lost.
+
+So before re-running, this reads the attempt's own transcript artifact (the
+one the shift keeps for logbook#6) and looks at the session's result. If it
+says the limit was hit and names a reset time in UTC, the re-run is not asked
+for now. The reply says when it will be, and writes `rerun_at` to
+GITHUB_OUTPUT; the watcher's second job sleeps until then and calls this
+again with `--after-wait`, which checks nobody has re-run it by hand in the
+meantime and then asks.
+
+It has to read the transcript before the re-run and not after: GitHub drops
+an attempt's artifacts from the run once the next attempt starts, so attempt
+1's transcript is not there to read once attempt 2 exists.
+
+Anything it can't read — no artifact, no result, a reset it can't parse —
+falls back to what it did before, which is re-run now. A limit whose reset is
+further off than MAX_WAIT_SECONDS is declined with the reset time, because a
+job can only sleep so long and the next scheduled shift will be along anyway.
+
 ## Switching it off
 
 Set the repository variable `SHIFT_AUTO_RERUN` to `off` (or `0`, `false`,
@@ -71,13 +102,25 @@ Env:
   SHIFT_AUTO_RERUN  optional, `off` to disable
   SLACK_API_BASE    optional, defaults to https://slack.com/api (tests)
   GITHUB_API_BASE   optional, defaults to https://api.github.com (tests)
+  GITHUB_OUTPUT     optional, where `rerun_at` goes when the re-run waits
+  RERUN_AT          required with --after-wait, epoch seconds to sleep until
+  NOW               optional, epoch seconds standing in for the clock (tests)
+
+Usage:
+  rerun-dead-shift.py               decide, and re-run now or schedule it
+  rerun-dead-shift.py --after-wait  sleep until RERUN_AT, then re-run
 """
 
+import io
 import json
 import os
+import re
 import sys
+import time
 import urllib.error
 import urllib.request
+import zipfile
+from datetime import datetime, timedelta, timezone
 
 # Kept identical to notify-shift-outcome.py on purpose: this script must be
 # silent for exactly the runs the watcher was silent about, or it replies in a
@@ -90,6 +133,24 @@ RERUNNABLE_CONCLUSION = "failure"
 OFF_VALUES = {"off", "0", "false", "no"}
 
 USERNAME = "shift watcher"
+
+# The watcher's waiting job has `timeout-minutes: 330`. Five and a half hours
+# covers any 5-hour window with room for the runner to start; a reset further
+# off than this is not a 5-hour limit and is a person's call.
+MAX_WAIT_SECONDS = 5 * 3600 + 15 * 60
+
+# A limit resets on the minute it names, give or take how the clock rounds.
+# Two minutes past it costs nothing and avoids landing on the same wall.
+RESET_MARGIN = timedelta(minutes=2)
+
+# "You've hit your 5-hour limit · resets 6:30pm (UTC)". The phrase is the CLI's
+# and could change; when it does, nothing matches and the old behaviour comes
+# back, which is the right failure.
+LIMIT_PATTERN = re.compile(r"hit your (?P<which>.+?) limit\b(?P<rest>.*)", re.IGNORECASE)
+RESET_PATTERN = re.compile(
+    r"resets\s+(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?\s*(?P<half>am|pm)\s*\(UTC\)\s*$",
+    re.IGNORECASE,
+)
 
 DECLINED_REASONS = {
     "cancelled": "somebody stopped this on purpose, and un-stopping it is not this script's call",
@@ -141,6 +202,113 @@ def decide(run, switch):
         return False, f"the conclusion is {shown} — {why}"
 
     return True, ""
+
+
+def github_get(api_base, token, path):
+    request = urllib.request.Request(
+        f"{api_base}{path}",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+    )
+    with urllib.request.urlopen(request, timeout=30) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+class _KeepRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def download_artifact(url, token):
+    """An artifact's zip is a 302 to signed blob storage.
+
+    urllib would follow it with our Authorization header still attached, and
+    the storage end refuses a request carrying credentials it didn't issue. So
+    take the redirect by hand and go to the signed URL bare.
+    """
+    opener = urllib.request.build_opener(_KeepRedirect)
+    request = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
+    try:
+        with opener.open(request, timeout=30) as response:
+            return response.read()
+    except urllib.error.HTTPError as exc:
+        location = exc.headers.get("Location") if exc.code in (301, 302, 303, 307, 308) else None
+        if not location:
+            raise
+    with urllib.request.urlopen(location, timeout=60) as response:
+        return response.read()
+
+
+def session_result(api_base, token, repository, run):
+    """The failed attempt's final result line, from its kept transcript, or None.
+
+    Returns (text, why_not): exactly one of them is None.
+    """
+    run_id, attempt = run.get("id"), run.get("run_attempt", 1)
+    suffix = f"-{run_id}-{attempt}"
+    try:
+        listing = github_get(
+            api_base, token, f"/repos/{repository}/actions/runs/{run_id}/artifacts?per_page=100"
+        )
+        matches = [
+            a for a in listing.get("artifacts", [])
+            if a.get("name", "").startswith("transcript-") and a.get("name", "").endswith(suffix)
+        ]
+        if not matches:
+            return None, f"attempt {attempt} kept no transcript"
+        blob = download_artifact(matches[0]["archive_download_url"], token)
+        with zipfile.ZipFile(io.BytesIO(blob)) as archive:
+            transcript = json.loads(archive.read("transcript.json").decode("utf-8"))
+    except (urllib.error.URLError, OSError, ValueError, KeyError, zipfile.BadZipFile) as exc:
+        return None, f"could not read the transcript: {exc}"
+
+    if not isinstance(transcript, list):
+        return None, "the transcript is not a list of messages"
+    results = [
+        m for m in transcript
+        if isinstance(m, dict) and m.get("type") == "result" and isinstance(m.get("result"), str)
+    ]
+    if not results:
+        return None, "the transcript has no result"
+    return results[-1]["result"], None
+
+
+def reset_after(text, failed_at):
+    """(limit_line, reset datetime or None) if the result is a usage limit, else None."""
+    found = LIMIT_PATTERN.search(text)
+    if not found:
+        return None
+    line = (text.strip().splitlines() or [""])[0][:200]
+    clock = RESET_PATTERN.search(found.group("rest"))
+    if not clock:
+        return line, None
+    hour, minute = int(clock.group("hour")), int(clock.group("minute") or 0)
+    if not (1 <= hour <= 12 and minute < 60):
+        return line, None
+    hour = hour % 12 + (12 if clock.group("half").lower() == "pm" else 0)
+    reset = failed_at.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    # The message names a clock time, not a date: it is the next one after the
+    # failure. 23:50 failing with "resets 12:30am" means tomorrow.
+    if reset <= failed_at:
+        reset += timedelta(days=1)
+    return line, reset
+
+
+def parse_time(value):
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def now():
+    override = os.environ.get("NOW", "")
+    if override:
+        return datetime.fromtimestamp(float(override), timezone.utc)
+    return datetime.now(timezone.utc)
 
 
 def rerun(api_base, token, repository, run_id):
@@ -204,6 +372,40 @@ def declined_message(run, repository, reason):
     )
 
 
+def hhmm(moment):
+    return moment.strftime("%H:%M UTC")
+
+
+def waiting_message(run, line, rerun_at):
+    name = run.get("name") or "the shift"
+    return (
+        f":hourglass_flowing_sand: Not re-running *{name}* yet — attempt 1 ended on "
+        f"the usage limit:\n> {line}\n"
+        f"Attempt 2 will be asked for at *{hhmm(rerun_at)}*, after it resets. "
+        "Asked for now, it would hit the same limit, the way it did on "
+        "11-15 and 11-29.\n"
+        "If you re-run it by hand before then, the wait sees that and stands down."
+    )
+
+
+def limit_declined_message(run, repository, line, reset):
+    when = f"it resets at {hhmm(reset)}, " if reset else "it doesn't say when in a form I can read, "
+    return (
+        f":no_entry_sign: Not re-running automatically — attempt 1 ended on the usage limit:\n"
+        f"> {line}\n"
+        f"{when}which is too far off for the watcher to wait out, and a re-run "
+        "before then fails the same way.\n" + by_hand(run, repository)
+    )
+
+
+def stood_down_message(run, current):
+    return (
+        f":ok_hand: Not re-running *{run.get('name') or 'the shift'}* after the wait — "
+        f"it is on attempt {current.get('run_attempt', '?')} "
+        f"({current.get('status', '?')}) already, so someone got there first."
+    )
+
+
 def post(api_base, token, channel, text, thread_ts):
     payload = {"channel": channel, "text": text, "username": USERNAME}
     if thread_ts:
@@ -232,7 +434,64 @@ def post(api_base, token, channel, text, thread_ts):
     return parsed.get("ts", "")
 
 
+def write_output(name, value):
+    path = os.environ.get("GITHUB_OUTPUT", "")
+    if path:
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(f"{name}={value}\n")
+
+
+def after_wait():
+    """The second half of a limit: sleep until the reset, then re-run, unless beaten to it."""
+    run = parse_run(require("WORKFLOW_RUN"))
+    try:
+        rerun_at = float(require("RERUN_AT"))
+    except ValueError:
+        fail("RERUN_AT is not a number of epoch seconds")
+    remaining = rerun_at - now().timestamp()
+    if remaining > 0:
+        print(f"sleeping {int(remaining)}s, until {hhmm(datetime.fromtimestamp(rerun_at, timezone.utc))}")
+        time.sleep(remaining)
+
+    github = os.environ.get("GITHUB_API_BASE", "https://api.github.com").rstrip("/")
+    token, repository = require("GITHUB_TOKEN"), require("GITHUB_REPOSITORY")
+    error = None
+    try:
+        current = github_get(github, token, f"/repos/{repository}/actions/runs/{run.get('id', '')}")
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        current, error = None, f"could not check the run before re-running it: {exc}"
+
+    # Same guard as the first half, re-read rather than remembered: a person
+    # may have pressed the button during the wait, and a second re-run on top
+    # of theirs is a third attempt nobody asked for.
+    if current is not None and (
+        current.get("run_attempt") != run.get("run_attempt", 1)
+        or current.get("status") != "completed"
+    ):
+        text = stood_down_message(run, current)
+    else:
+        if error is None:
+            error = rerun(github, token, repository, run.get("id", ""))
+        text = rerun_message(run) if error is None else refused_message(run, repository, error)
+
+    ts = post(
+        os.environ.get("SLACK_API_BASE", "https://slack.com/api").rstrip("/"),
+        require("SLACK_BOT_TOKEN"),
+        require("SLACK_INCIDENTS"),
+        text,
+        os.environ.get("INCIDENT_TS", ""),
+    )
+    print(f"posted to {os.environ.get('SLACK_INCIDENTS')} as {ts}")
+    if error:
+        fail(error)
+
+
 def main():
+    if sys.argv[1:] == ["--after-wait"]:
+        return after_wait()
+    if sys.argv[1:]:
+        fail(f"unknown arguments {sys.argv[1:]}; the only one is --after-wait")
+
     run = parse_run(require("WORKFLOW_RUN"))
 
     if run.get("conclusion") in QUIET_CONCLUSIONS:
@@ -246,17 +505,40 @@ def main():
     should, reason = decide(run, os.environ.get("SHIFT_AUTO_RERUN", ""))
 
     error = None
+    github = os.environ.get("GITHUB_API_BASE", "https://api.github.com").rstrip("/")
+    limit = None
+    if should:
+        result, why_not = session_result(github, require("GITHUB_TOKEN"), require("GITHUB_REPOSITORY"), run)
+        if result is None:
+            print(f"not checking for a usage limit: {why_not}")
+        else:
+            failed_at = parse_time(run.get("updated_at")) or now()
+            limit = reset_after(result, failed_at)
+
+    if limit is not None:
+        line, reset = limit
+        rerun_at = reset + RESET_MARGIN if reset else None
+        if rerun_at is not None and rerun_at <= now():
+            limit = None  # already reset by the time anyone looked; go now
+        elif rerun_at is None or (rerun_at - now()).total_seconds() > MAX_WAIT_SECONDS:
+            should = False
+            text = limit_declined_message(run, repository, line, reset)
+        else:
+            should = False
+            write_output("rerun_at", int(rerun_at.timestamp()))
+            text = waiting_message(run, line, rerun_at)
+
     if should:
         # Ask GitHub before announcing it, so the thread never claims a re-run
         # that was refused.
         error = rerun(
-            os.environ.get("GITHUB_API_BASE", "https://api.github.com").rstrip("/"),
+            github,
             require("GITHUB_TOKEN"),
             require("GITHUB_REPOSITORY"),
             run.get("id", ""),
         )
         text = rerun_message(run) if error is None else refused_message(run, repository, error)
-    else:
+    elif limit is None:
         text = declined_message(run, repository, reason)
 
     ts = post(
