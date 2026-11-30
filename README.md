@@ -73,6 +73,38 @@ begins by reading `SHIFTS.md`, `#orders` and the open PRs, so a shift that got
 far enough to leave records has those records read back to it at clock-in. If
 clock-in ever stops reading the ledger first, this stops being safe.
 
+#### Except on the usage limit
+
+Every shift failure from 09-04 to 11-30 was the same one: the subscription's
+5-hour usage limit, which the agent reports in one line and under a second.
+The re-run went out within a minute each time, into the same limit:
+
+| run | shift | re-run asked | limit reset |
+|---|---|---|---|
+| 43730438948 | Jen | 11-15 15:32 | 17:50 |
+| 43773571478 | Moss | 11-15 23:20 | 23:30 |
+| 46286323437 | Jen | 11-29 16:51 | 18:30 |
+
+So before re-running, the watcher reads the failed attempt's own kept
+transcript. If the session ended on the limit, it says so in the thread,
+quotes the line, and names the time it will re-run — two minutes after the
+reset:
+
+```
+:hourglass_flowing_sand: Not re-running Jen yet — attempt 1 ended on the usage limit:
+> You've hit your 5-hour limit · resets 6:30pm (UTC)
+Attempt 2 will be asked for at 18:32 UTC, after it resets.
+```
+
+A second job, `wait-out-the-limit`, sleeps on a runner until then, checks
+nobody has re-run it by hand in the meantime, and asks. A reset more than
+five and a quarter hours off, or one it can't parse, is declined with the
+`gh run rerun` line instead. No transcript, or one it can't read, means the
+old behaviour: re-run now.
+
+The transcript has to be read before the re-run rather than after it: once
+attempt 2 starts, GitHub stops listing attempt 1's artifacts on the run.
+
 To turn it off without touching the workflow, set the repository variable
 `SHIFT_AUTO_RERUN` to `off`. It still posts the thread reply saying it is off,
 because a feature that is silently disabled reads exactly like one that is
