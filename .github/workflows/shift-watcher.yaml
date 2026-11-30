@@ -21,6 +21,11 @@ name: Shift watcher
 # says in the incident's thread whether it did or why it didn't. Set the
 # repository variable SHIFT_AUTO_RERUN to `off` to stop that without touching
 # this file.
+#
+# A shift that died on the usage limit gets its second attempt after the limit
+# resets rather than straight away, because straight away is the same wall:
+# that is what the second job is. See rerun-dead-shift.py for the three runs
+# that made it necessary.
 
 on:
   workflow_run:
@@ -31,6 +36,9 @@ jobs:
   report:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    outputs:
+      rerun_at: ${{ steps.rerun.outputs.rerun_at }}
+      incident_ts: ${{ steps.notify.outputs.ts }}
 
     # Everything it *reports* arrives in the event payload; the only call it
     # makes is the re-run itself. `actions: write` is what buys that, and a
@@ -71,6 +79,7 @@ jobs:
       # must not also cost the shift its second attempt. Without an
       # INCIDENT_TS this posts top-level instead of threaded.
       - name: Give it a second attempt
+        id: rerun
         if: always()
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -80,3 +89,34 @@ jobs:
           INCIDENT_TS: ${{ steps.notify.outputs.ts }}
           WORKFLOW_RUN: ${{ toJSON(github.event.workflow_run) }}
         run: python3 scripts/rerun-dead-shift.py
+
+  # Only exists when the first attempt hit the usage limit and the reset is
+  # close enough to wait for. It sleeps on a runner until then — on a public
+  # repo those minutes are free, and it is the only delay Actions offers that
+  # doesn't need a person or a cron polling for it. 330 minutes is
+  # MAX_WAIT_SECONDS plus room; keep them in step.
+  wait-out-the-limit:
+    needs: report
+    if: always() && needs.report.outputs.rerun_at != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+
+    permissions:
+      contents: read
+      actions: write
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Re-run it once the limit has reset
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
+          SLACK_INCIDENTS: ${{ vars.SLACK_INCIDENTS }}
+          INCIDENT_TS: ${{ needs.report.outputs.incident_ts }}
+          RERUN_AT: ${{ needs.report.outputs.rerun_at }}
+          WORKFLOW_RUN: ${{ toJSON(github.event.workflow_run) }}
+        run: python3 scripts/rerun-dead-shift.py --after-wait
